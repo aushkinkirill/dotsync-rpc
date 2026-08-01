@@ -1,0 +1,10 @@
+version: 1
+default_profile: laptop
+whitelist:
+  - .bashrc
+  - .gitconfig
+  - .config/dotsync/profiles.yml
+profiles:
+  laptop: local-devnet
+  workstation: staging-rpc
+  testbox: dry-run
