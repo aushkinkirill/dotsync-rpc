@@ -1,0 +1,172 @@
+#!/usr/bin/env bash
+set -eu
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+ROOT_DIR=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
+# shellcheck source=lib/whitelist.sh
+. "$ROOT_DIR/lib/whitelist.sh"
+
+usage() {
+  cat <<'USAGE'
+Usage: dotsync COMMAND [options]
+
+Commands:
+  list       print whitelisted paths and the default profile
+  status     compare source and target trees
+  apply      copy changed whitelisted files into the target
+  profile    print the endpoint label for a profile
+
+Options:
+  --config PATH    config file (default: config/dotsync.yml)
+  --source PATH    source root (default: $HOME)
+  --target PATH    target root (default: $HOME)
+  --profile NAME   profile name for status/apply/profile
+  --dry-run        show copy actions without writing
+  -h, --help       show this help
+USAGE
+}
+
+config="$ROOT_DIR/config/dotsync.yml"
+source_root="${HOME:-}"
+target_root="${HOME:-}"
+profile=""
+dry_run=0
+command=""
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    list|status|apply|profile)
+      command="$1"
+      shift
+      ;;
+    --config)
+      [ "$#" -ge 2 ] || { usage >&2; exit 2; }
+      config="$2"
+      shift 2
+      ;;
+    --source)
+      [ "$#" -ge 2 ] || { usage >&2; exit 2; }
+      source_root="$2"
+      shift 2
+      ;;
+    --target)
+      [ "$#" -ge 2 ] || { usage >&2; exit 2; }
+      target_root="$2"
+      shift 2
+      ;;
+    --profile)
+      [ "$#" -ge 2 ] || { usage >&2; exit 2; }
+      profile="$2"
+      shift 2
+      ;;
+    --dry-run)
+      dry_run=1
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      printf 'unknown argument: %s\n' "$1" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
+[ -n "$command" ] || { usage >&2; exit 2; }
+[ -f "$config" ] || { printf 'missing config: %s\n' "$config" >&2; exit 1; }
+
+selected_profile() {
+  local default_name
+  default_name=$(read_config_value default_profile "$config" || true)
+  printf '%s\n' "${profile:-$default_name}"
+}
+
+file_hash() {
+  local path="$1"
+  if [ ! -f "$path" ]; then
+    printf 'missing\n'
+  elif command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$path" | awk '{print $1}'
+  else
+    cksum "$path" | awk '{print $1 ":" $2}'
+  fi
+}
+
+cmd_list() {
+  local rel
+  printf 'config: %s\n' "$config"
+  printf 'default_profile: %s\n' "$(read_config_value default_profile "$config" || printf 'unset')"
+  while IFS= read -r rel; do
+    printf '%s\n' "$rel"
+  done < <(read_whitelist "$config")
+}
+
+cmd_profile() {
+  local name endpoint
+  name=$(selected_profile)
+  [ -n "$name" ] || { printf 'no profile selected\n' >&2; return 2; }
+  endpoint=$(read_profile_endpoint "$name" "$config" || true)
+  [ -n "$endpoint" ] || { printf 'unknown profile: %s\n' "$name" >&2; return 1; }
+  printf '%s -> %s\n' "$name" "$endpoint"
+}
+
+cmd_status() {
+  local rel src dst name
+  name=$(selected_profile)
+  printf 'profile: %s\n' "${name:-unset}"
+  printf 'source: %s\n' "$source_root"
+  printf 'target: %s\n' "$target_root"
+  while IFS= read -r rel; do
+    safe_relative_path "$rel" || { printf 'skip invalid: %s\n' "$rel"; continue; }
+    src="$source_root/$rel"
+    dst="$target_root/$rel"
+    if [ ! -e "$src" ]; then
+      printf 'missing: %s\n' "$rel"
+    elif [ ! -e "$dst" ]; then
+      printf 'new: %s\n' "$rel"
+    elif [ "$(file_hash "$src")" != "$(file_hash "$dst")" ]; then
+      printf 'changed: %s\n' "$rel"
+    fi
+  done < <(read_whitelist "$config")
+}
+
+cmd_apply() {
+  local rel src dst backup stamp name
+  name=$(selected_profile)
+  stamp=$(date +%Y%m%d%H%M%S)
+  printf 'profile: %s\n' "${name:-unset}"
+  while IFS= read -r rel; do
+    safe_relative_path "$rel" || { printf 'skip invalid: %s\n' "$rel"; continue; }
+    src="$source_root/$rel"
+    dst="$target_root/$rel"
+    if [ ! -e "$src" ]; then
+      printf 'missing: %s\n' "$rel"
+      continue
+    fi
+    if [ -e "$dst" ] && [ "$(file_hash "$src")" = "$(file_hash "$dst")" ]; then
+      continue
+    fi
+    if [ "$dry_run" -eq 1 ]; then
+      printf 'would copy: %s\n' "$rel"
+      continue
+    fi
+    mkdir -p "$(dirname "$dst")"
+    if [ -e "$dst" ]; then
+      backup="$dst.dotsync-$stamp"
+      cp -p "$dst" "$backup"
+      printf 'backup: %s\n' "$backup"
+    fi
+    cp -p "$src" "$dst"
+    printf 'copied: %s\n' "$rel"
+  done < <(read_whitelist "$config")
+}
+
+case "$command" in
+  list) cmd_list ;;
+  profile) cmd_profile ;;
+  status) cmd_status ;;
+  apply) cmd_apply ;;
+esac
